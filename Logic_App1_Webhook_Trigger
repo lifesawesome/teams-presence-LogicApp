@@ -1,0 +1,313 @@
+{
+    "definition": {
+        "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+        "contentVersion": "1.0.0.0",
+        "triggers": {
+            "When_HTTP_request_received": {
+                "type": "Request",
+                "kind": "Http",
+                "inputs": {
+                    "schema": {}
+                }
+            }
+        },
+        "actions": {
+            "Check_ValidationToken": {
+                "type": "If",
+                "expression": {
+                    "and": [
+                        {
+                            "not": {
+                                "equals": [
+                                    "@triggerOutputs()['queries']?['validationToken']",
+                                    "@null"
+                                ]
+                            }
+                        }
+                    ]
+                },
+                "actions": {
+                    "Return_ValidationToken": {
+                        "type": "Response",
+                        "kind": "Http",
+                        "inputs": {
+                            "statusCode": 200,
+                            "headers": {
+                                "Content-Type": "text/plain"
+                            },
+                            "body": "@triggerOutputs()['queries']['validationToken']"
+                        }
+                    }
+                },
+                "else": {
+                    "actions": {
+                        "Parse_Notification": {
+                            "type": "ParseJson",
+                            "inputs": {
+                                "content": "@triggerBody()",
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "value": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "subscriptionId": {
+                                                        "type": "string"
+                                                    },
+                                                    "clientState": {
+                                                        "type": "string"
+                                                    },
+                                                    "changeType": {
+                                                        "type": "string"
+                                                    },
+                                                    "resource": {
+                                                        "type": "string"
+                                                    },
+                                                    "resourceData": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "id": {
+                                                                "type": [
+                                                                    "string",
+                                                                    "null"
+                                                                ]
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "Get_Delegated_Token": {
+                            "type": "Http",
+                            "inputs": {
+                                "uri": "https://login.microsoftonline.com/@{parameters('tenant_id')}/oauth2/v2.0/token",
+                                "method": "POST",
+                                "headers": {
+                                    "Content-Type": "application/x-www-form-urlencoded"
+                                },
+                                "body": "@{concat('grant_type=refresh_token&client_id=', parameters('client_id'), '&client_secret=', parameters('client_secret'), '&refresh_token=', parameters('delegated_refresh_token'), '&scope=', encodeUriComponent('https://graph.microsoft.com/Presence.Read.All offline_access'))}"
+                            },
+                            "runAfter": {
+                                "Parse_Notification": [
+                                    "Succeeded"
+                                ]
+                            }
+                        },
+                        "Parse_Delegated_Token": {
+                            "type": "ParseJson",
+                            "inputs": {
+                                "content": "@body('Get_Delegated_Token')",
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "access_token": {
+                                            "type": "string"
+                                        }
+                                    }
+                                }
+                            },
+                            "runAfter": {
+                                "Get_Delegated_Token": [
+                                    "Succeeded"
+                                ]
+                            }
+                        },
+                        "For_each_notification": {
+                            "type": "Foreach",
+                            "foreach": "@body('Parse_Notification')?['value']",
+                            "actions": {
+                                "Validate_ClientState": {
+                                    "type": "If",
+                                    "expression": {
+                                        "and": [
+                                            {
+                                                "equals": [
+                                                    "@items('For_each_notification')?['clientState']",
+                                                    "@parameters('client_state')"
+                                                ]
+                                            }
+                                        ]
+                                    },
+                                    "actions": {
+                                        "Extract_UserId": {
+                                            "type": "Compose",
+                                            "inputs": "@coalesce(items('For_each_notification')?['resourceData']?['id'], last(split(items('For_each_notification')?['resource'], '''')))"
+                                        },
+                                        "Get_User_Presence": {
+                                            "type": "Http",
+                                            "inputs": {
+                                                "uri": "https://graph.microsoft.com/v1.0/users/@{outputs('Extract_UserId')}/presence",
+                                                "method": "GET",
+                                                "headers": {
+                                                    "Authorization": "Bearer @{body('Parse_Delegated_Token')?['access_token']}",
+                                                    "Content-Type": "application/json"
+                                                }
+                                            },
+                                            "runAfter": {
+                                                "Extract_UserId": [
+                                                    "Succeeded"
+                                                ]
+                                            }
+                                        },
+                                        "Parse_Presence": {
+                                            "type": "ParseJson",
+                                            "inputs": {
+                                                "content": "@body('Get_User_Presence')",
+                                                "schema": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "id": {
+                                                            "type": "string"
+                                                        },
+                                                        "availability": {
+                                                            "type": "string"
+                                                        },
+                                                        "activity": {
+                                                            "type": "string"
+                                                        },
+                                                        "outOfOfficeSettings": {
+                                                            "type": "object",
+                                                            "properties": {
+                                                                "isOutOfOffice": {
+                                                                    "type": [
+                                                                        "boolean",
+                                                                        "null"
+                                                                    ]
+                                                                },
+                                                                "message": {
+                                                                    "type": [
+                                                                        "string",
+                                                                        "null"
+                                                                    ]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            "runAfter": {
+                                                "Get_User_Presence": [
+                                                    "Succeeded"
+                                                ]
+                                            }
+                                        },
+                                        "Post_to_Salesforce": {
+                                            "type": "Http",
+                                            "inputs": {
+                                                "uri": "@parameters('salesforce_endpoint')",
+                                                "method": "POST",
+                                                "headers": {
+                                                    "Content-Type": "application/json"
+                                                },
+                                                "body": {
+                                                    "userId": "@{outputs('Extract_UserId')}",
+                                                    "availability": "@{body('Parse_Presence')?['availability']}",
+                                                    "activity": "@{body('Parse_Presence')?['activity']}",
+                                                    "isOutOfOffice": "@{body('Parse_Presence')?['outOfOfficeSettings']?['isOutOfOffice']}",
+                                                    "timestampUtc": "@{utcNow()}",
+                                                    "source": "Microsoft Graph Presence"
+                                                }
+                                            },
+                                            "runAfter": {
+                                                "Parse_Presence": [
+                                                    "Succeeded"
+                                                ]
+                                            }
+                                        }
+                                    },
+                                    "else": {
+                                        "actions": {
+                                            "Log_Invalid_ClientState": {
+                                                "type": "Compose",
+                                                "inputs": "Invalid clientState - notification ignored."
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            "runAfter": {
+                                "Parse_Delegated_Token": [
+                                    "Succeeded"
+                                ]
+                            }
+                        },
+                        "Return_Success": {
+                            "type": "Response",
+                            "kind": "Http",
+                            "inputs": {
+                                "statusCode": 200,
+                                "body": {
+                                    "status": "processed",
+                                    "timestampUtc": "@utcNow()"
+                                }
+                            },
+                            "runAfter": {
+                                "For_each_notification": [
+                                    "Succeeded",
+                                    "Failed",
+                                    "Skipped"
+                                ]
+                            }
+                        }
+                    }
+                },
+                "runAfter": {}
+            }
+        },
+        "outputs": {},
+        "parameters": {
+            "tenant_id": {
+                "type": "String"
+            },
+            "client_id": {
+                "type": "String"
+            },
+            "client_secret": {
+                "type": "String"
+            },
+            "delegated_refresh_token": {
+                "type": "String"
+            },
+            "client_state": {
+                "type": "String"
+            },
+            "salesforce_endpoint": {
+                "type": "String"
+            },
+            "$connections": {
+                "type": "Object",
+                "defaultValue": {}
+            }
+        }
+    },
+    "parameters": {
+        "tenant_id": {
+            "value": "<YOUR_TENANT_ID>"
+        },
+        "client_id": {
+            "value": "<YOUR_CLIENT_ID>"
+        },
+        "client_secret": {
+            "value": "<YOUR_CLIENT_SECRET>"
+        },
+        "delegated_refresh_token": {
+            "value": "<YOUR_DELEGATED_REFRESH_TOKEN>"
+        },
+        "client_state": {
+            "value": "SecureRandomString123"
+        },
+        "salesforce_endpoint": {
+            "value": "https://newport--voicedev.sandbox.my.salesforce.com/services/apexrest/TeamsPresence/"
+        },
+        "$connections": {
+            "type": "Object",
+            "value": {}
+        }
+    }
+}

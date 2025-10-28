@@ -1,0 +1,418 @@
+{
+    "definition": {
+        "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+        "contentVersion": "1.0.0.0",
+        "triggers": {
+            "Every_30_Minutes": {
+                "type": "Recurrence",
+                "recurrence": {
+                    "frequency": "Minute",
+                    "interval": 30
+                }
+            }
+        },
+        "actions": {
+            "Get_Delegated_Token": {
+                "type": "Http",
+                "inputs": {
+                    "uri": "https://login.microsoftonline.com/@{parameters('tenant_id')}/oauth2/v2.0/token",
+                    "method": "POST",
+                    "headers": {
+                        "Content-Type": "application/x-www-form-urlencoded"
+                    },
+                    "body": "grant_type=refresh_token&client_id=@{parameters('client_id')}&client_secret=@{parameters('client_secret')}&refresh_token=@{parameters('delegated_refresh_token')}&scope=offline_access%20https://graph.microsoft.com/Presence.Read.All"
+                },
+                "runAfter": {}
+            },
+            "Parse_Delegated_Token": {
+                "type": "ParseJson",
+                "inputs": {
+                    "content": "@body('Get_Delegated_Token')",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "access_token": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                },
+                "runAfter": {
+                    "Get_Delegated_Token": [
+                        "Succeeded"
+                    ]
+                }
+            },
+            "Get_App_Token": {
+                "type": "Http",
+                "inputs": {
+                    "uri": "https://login.microsoftonline.com/@{parameters('tenant_id')}/oauth2/v2.0/token",
+                    "method": "POST",
+                    "headers": {
+                        "Content-Type": "application/x-www-form-urlencoded"
+                    },
+                    "body": "grant_type=client_credentials&client_id=@{parameters('client_id')}&client_secret=@{parameters('client_secret')}&scope=https%3A%2F%2Fgraph.microsoft.com%2F.default"
+                },
+                "runAfter": {
+                    "Parse_Delegated_Token": [
+                        "Succeeded"
+                    ]
+                }
+            },
+            "Parse_App_Token": {
+                "type": "ParseJson",
+                "inputs": {
+                    "content": "@body('Get_App_Token')",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "access_token": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                },
+                "runAfter": {
+                    "Get_App_Token": [
+                        "Succeeded"
+                    ]
+                }
+            },
+            "List_Group_Members": {
+                "type": "Http",
+                "inputs": {
+                    "uri": "https://graph.microsoft.com/v1.0/groups/@{parameters('target_group_id')}/members?$select=id",
+                    "method": "GET",
+                    "headers": {
+                        "Authorization": "Bearer @{body('Parse_App_Token')?['access_token']}"
+                    }
+                },
+                "runAfter": {
+                    "Parse_App_Token": [
+                        "Succeeded"
+                    ]
+                }
+            },
+            "Parse_Group_Members": {
+                "type": "ParseJson",
+                "inputs": {
+                    "content": "@body('List_Group_Members')",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "value": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": {
+                                            "type": "string"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "runAfter": {
+                    "List_Group_Members": [
+                        "Succeeded"
+                    ]
+                }
+            },
+            "Extract_User_IDs": {
+                "type": "Select",
+                "inputs": {
+                    "from": "@body('Parse_Group_Members')?['value']",
+                    "select": "@item()?['id']"
+                },
+                "runAfter": {
+                    "Parse_Group_Members": [
+                        "Succeeded"
+                    ]
+                }
+            },
+            "List_Existing_Subscriptions": {
+                "type": "Http",
+                "inputs": {
+                    "uri": "https://graph.microsoft.com/v1.0/subscriptions",
+                    "method": "GET",
+                    "headers": {
+                        "Authorization": "Bearer @{body('Parse_Delegated_Token')?['access_token']}"
+                    }
+                },
+                "runAfter": {
+                    "Extract_User_IDs": [
+                        "Succeeded"
+                    ]
+                }
+            },
+            "Parse_Subscriptions": {
+                "type": "ParseJson",
+                "inputs": {
+                    "content": "@body('List_Existing_Subscriptions')",
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "value": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": {
+                                            "type": "string"
+                                        },
+                                        "resource": {
+                                            "type": "string"
+                                        },
+                                        "notificationUrl": {
+                                            "type": "string"
+                                        },
+                                        "expirationDateTime": {
+                                            "type": "string"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                "runAfter": {
+                    "List_Existing_Subscriptions": [
+                        "Succeeded"
+                    ]
+                }
+            },
+            "Filter_Our_Subscriptions": {
+                "type": "Query",
+                "inputs": {
+                    "from": "@body('Parse_Subscriptions')?['value']",
+                    "where": "@and(contains(item()?['resource'], 'communications/presences'), equals(item()?['notificationUrl'], parameters('notification_url')))"
+                },
+                "runAfter": {
+                    "Parse_Subscriptions": [
+                        "Succeeded"
+                    ]
+                }
+            },
+            "Check_Subscriptions_Exist": {
+                "type": "If",
+                "expression": {
+                    "and": [
+                        {
+                            "greater": [
+                                "@length(body('Filter_Our_Subscriptions'))",
+                                0
+                            ]
+                        }
+                    ]
+                },
+                "actions": {
+                    "Renew_Each_Subscription": {
+                        "type": "Foreach",
+                        "foreach": "@body('Filter_Our_Subscriptions')",
+                        "actions": {
+                            "Calculate_Expiry_Time": {
+                                "type": "Compose",
+                                "inputs": "@div(sub(ticks(items('Renew_Each_Subscription')?['expirationDateTime']), ticks(utcNow())), 600000000)"
+                            },
+                            "Check_If_Expiring_Soon": {
+                                "type": "If",
+                                "expression": {
+                                    "and": [
+                                        {
+                                            "lessOrEquals": [
+                                                "@outputs('Calculate_Expiry_Time')",
+                                                20
+                                            ]
+                                        }
+                                    ]
+                                },
+                                "actions": {
+                                    "Patch_Subscription": {
+                                        "type": "Http",
+                                        "inputs": {
+                                            "uri": "https://graph.microsoft.com/v1.0/subscriptions/@{items('Renew_Each_Subscription')?['id']}",
+                                            "method": "PATCH",
+                                            "headers": {
+                                                "Authorization": "Bearer @{body('Parse_Delegated_Token')?['access_token']}",
+                                                "Content-Type": "application/json"
+                                            },
+                                            "body": {
+                                                "expirationDateTime": "@{addToTime(utcNow(), 55, 'Minute')}"
+                                            }
+                                        }
+                                    }
+                                },
+                                "else": {
+                                    "actions": {}
+                                },
+                                "runAfter": {
+                                    "Calculate_Expiry_Time": [
+                                        "Succeeded"
+                                    ]
+                                }
+                            }
+                        }
+                    }
+                },
+                "else": {
+                    "actions": {
+                        "Create_New_Batches": {
+                            "type": "Compose",
+                            "inputs": "@range(0, add(div(length(body('Extract_User_IDs')), parameters('batch_size')), if(equals(mod(length(body('Extract_User_IDs')), parameters('batch_size')), 0), 0, 1)))"
+                        },
+                        "For_Each_Batch": {
+                            "type": "Foreach",
+                            "foreach": "@outputs('Create_New_Batches')",
+                            "actions": {
+                                "Get_Batch_Users": {
+                                    "type": "Compose",
+                                    "inputs": "@take(skip(body('Extract_User_IDs'), mul(item(), parameters('batch_size'))), parameters('batch_size'))"
+                                },
+                                "Format_User_List": {
+                                    "type": "Compose",
+                                    "inputs": "@join(outputs('Get_Batch_Users'), concat('''',',',''''))",
+                                    "runAfter": {
+                                        "Get_Batch_Users": [
+                                            "Succeeded"
+                                        ]
+                                    }
+                                },
+                                "Create_Batch_Subscription": {
+                                    "type": "Http",
+                                    "inputs": {
+                                        "uri": "https://graph.microsoft.com/v1.0/subscriptions",
+                                        "method": "POST",
+                                        "headers": {
+                                            "Authorization": "Bearer @{body('Parse_Delegated_Token')?['access_token']}",
+                                            "Content-Type": "application/json"
+                                        },
+                                        "body": {
+                                            "changeType": "updated",
+                                            "notificationUrl": "@parameters('notification_url')",
+                                            "resource": "/communications/presences?$filter=id in ('@{outputs('Format_User_List')}')",
+                                            "expirationDateTime": "@{addToTime(utcNow(), 55, 'Minute')}",
+                                            "clientState": "@parameters('client_state')"
+                                        }
+                                    },
+                                    "runAfter": {
+                                        "Format_User_List": [
+                                            "Succeeded"
+                                        ]
+                                    }
+                                },
+                                "Delay_Between_Creates": {
+                                    "type": "Wait",
+                                    "inputs": {
+                                        "interval": {
+                                            "count": 2,
+                                            "unit": "Second"
+                                        }
+                                    },
+                                    "runAfter": {
+                                        "Create_Batch_Subscription": [
+                                            "Succeeded"
+                                        ]
+                                    }
+                                }
+                            },
+                            "runAfter": {
+                                "Create_New_Batches": [
+                                    "Succeeded"
+                                ]
+                            },
+                            "runtimeConfiguration": {
+                                "concurrency": {
+                                    "repetitions": 1
+                                }
+                            }
+                        }
+                    }
+                },
+                "runAfter": {
+                    "Filter_Our_Subscriptions": [
+                        "Succeeded"
+                    ]
+                }
+            },
+            "Summary": {
+                "type": "Compose",
+                "inputs": {
+                    "totalUsers": "@length(body('Extract_User_IDs'))",
+                    "subscriptionsFound": "@length(body('Filter_Our_Subscriptions'))",
+                    "action": "@if(greater(length(body('Filter_Our_Subscriptions')), 0), 'renewed', 'created')",
+                    "timestamp": "@utcNow()"
+                },
+                "runAfter": {
+                    "Check_Subscriptions_Exist": [
+                        "Succeeded",
+                        "Failed",
+                        "Skipped"
+                    ]
+                }
+            }
+        },
+        "parameters": {
+            "tenant_id": {
+                "type": "String"
+            },
+            "client_id": {
+                "type": "String"
+            },
+            "client_secret": {
+                "type": "String"
+            },
+            "delegated_refresh_token": {
+                "type": "String"
+            },
+            "target_group_id": {
+                "type": "String"
+            },
+            "notification_url": {
+                "type": "String"
+            },
+            "client_state": {
+                "type": "String"
+            },
+            "batch_size": {
+                "defaultValue": 650,
+                "type": "Int"
+            },
+            "$connections": {
+                "type": "Object",
+                "defaultValue": {}
+            }
+        }
+    },
+    "parameters": {
+        "tenant_id": {
+            "value": "YOUR_TENANT_ID"
+        },
+        "client_id": {
+            "value": "YOUR_CLIENT_ID"
+        },
+        "client_secret": {
+            "value": "YOUR_CLIENT_SECRET"
+        },
+        "delegated_refresh_token": {
+            "value": "YOUR_DELEGATED_REFRESH_TOKEN"
+        },
+        "target_group_id": {
+            "value": "YOUR_CSR_GROUP_OBJECT_ID"
+        },
+        "notification_url": {
+            "value": "https://prod-xx.logic.azure.com/.../triggers/manual/invoke..."
+        },
+        "client_state": {
+            "value": "SecureRandomString12345"
+        },
+        "batch_size": {
+            "value": 650
+        },
+        "$connections": {
+            "type": "Object",
+            "value": {}
+        }
+    }
+}
